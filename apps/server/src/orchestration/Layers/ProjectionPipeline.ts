@@ -615,6 +615,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             unsettledAt: null,
             snoozedUntil: null,
             snoozedAt: null,
+            snoozeCommandId: null,
             pinnedAt: null,
             pinOrderKey: null,
             activeOrderKey: null,
@@ -712,6 +713,12 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             ...existingRow.value,
             snoozedUntil: event.payload.snoozedUntil,
             snoozedAt: event.payload.snoozedAt,
+            // Same-wake commands get receipts but do not change the placement.
+            snoozeCommandId:
+              existingRow.value.snoozedUntil === event.payload.snoozedUntil &&
+              existingRow.value.snoozedAt !== null
+                ? existingRow.value.snoozeCommandId
+                : event.commandId,
             updatedAt: event.payload.updatedAt,
           });
           return;
@@ -728,6 +735,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             ...existingRow.value,
             snoozedUntil: null,
             snoozedAt: null,
+            snoozeCommandId: null,
             updatedAt: event.payload.updatedAt,
           });
           return;
