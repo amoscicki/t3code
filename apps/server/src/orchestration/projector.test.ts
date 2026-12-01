@@ -97,6 +97,7 @@ describe("orchestration projector", () => {
         unsettledAt: null,
         snoozedUntil: null,
         snoozedAt: null,
+        snoozeCommandId: null,
         deletedAt: null,
         messages: [],
         proposedPlans: [],

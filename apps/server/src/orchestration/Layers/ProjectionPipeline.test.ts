@@ -6,6 +6,9 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
   MessageId,
+  OrchestrationShellSnapshot,
+  OrchestrationThreadDetailSnapshot,
+  OrchestrationThreadShell,
   ProjectId,
   ThreadId,
   ThreadLinkedPullRequest,
@@ -21,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import { makeSqlStatementCounter } from "../../../integration/SqlStatementCounter.integration.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -3879,24 +3883,122 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
   ),
 );
 
-const engineLayer = it.layer(
-  OrchestrationEngineLive.pipe(
-    Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-    Layer.provide(ThreadBackgroundLiveness.layer),
-    Layer.provide(ThreadPlanProgress.layer),
-    Layer.provide(OrchestrationProjectionPipelineLive),
-    Layer.provide(OrchestrationEventStoreLive),
-    Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-    Layer.provide(RepositoryIdentityResolver.layer),
-    Layer.provideMerge(SqlitePersistenceMemory),
-    Layer.provideMerge(
-      ServerConfig.layerTest(process.cwd(), {
-        prefix: "t3-projection-pipeline-engine-dispatch-",
-      }),
-    ),
-    Layer.provideMerge(NodeServices.layer),
+const engineTestLayer = OrchestrationEngineLive.pipe(
+  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provide(ThreadBackgroundLiveness.layer),
+  Layer.provide(ThreadPlanProgress.layer),
+  Layer.provide(OrchestrationProjectionPipelineLive),
+  Layer.provide(OrchestrationEventStoreLive),
+  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+  Layer.provide(RepositoryIdentityResolver.layer),
+  Layer.provideMerge(SqlitePersistenceMemory),
+  Layer.provideMerge(
+    ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-projection-pipeline-engine-dispatch-",
+    }),
   ),
+  Layer.provideMerge(NodeServices.layer),
 );
+
+it.layer(Layer.fresh(engineTestLayer))("snooze placement projection", (it) => {
+  it.effect("projects the command that owns a snooze placement into shell and detail", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const firstWake = "2026-01-01T00:01:00.000Z";
+      const laterWake = "2026-01-01T00:02:00.000Z";
+      const projectId = ProjectId.make("project-snooze-origin");
+      const threadId = ThreadId.make("thread-snooze-origin");
+      const firstCommandId = CommandId.make("cmd-snooze-initial");
+      const laterCommandId = CommandId.make("cmd-snooze-changed");
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" };
+      const encodeShellSnapshot = Schema.encodeEffect(OrchestrationShellSnapshot);
+      const encodeShell = Schema.encodeEffect(OrchestrationThreadShell);
+      const encodeDetail = Schema.encodeEffect(OrchestrationThreadDetailSnapshot);
+      const assertPlacement = (snoozedUntil: string | null, snoozeCommandId: CommandId | null) =>
+        Effect.gen(function* () {
+          const snapshot = yield* encodeShellSnapshot(yield* snapshots.getShellSnapshot());
+          const shell = yield* encodeShell(
+            Option.getOrThrow(yield* snapshots.getThreadShellById(threadId)),
+          );
+          const detail = yield* encodeDetail(
+            Option.getOrThrow(yield* snapshots.getThreadDetailSnapshot(threadId)),
+          );
+          assert.include(
+            snapshot.threads.find((thread) => thread.id === threadId),
+            {
+              snoozedUntil,
+              snoozeCommandId,
+            },
+          );
+          assert.include(shell, { snoozedUntil, snoozeCommandId });
+          assert.include(detail.thread, { snoozedUntil, snoozeCommandId });
+        });
+
+      yield* TestClock.setTime(Date.parse(createdAt));
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-snooze-project"),
+        projectId,
+        title: "Project",
+        workspaceRoot: "/tmp/project-snooze-origin",
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-snooze-thread"),
+        threadId,
+        projectId,
+        title: "Thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.snooze",
+        commandId: firstCommandId,
+        threadId,
+        snoozedUntil: firstWake,
+      });
+      yield* assertPlacement(firstWake, firstCommandId);
+
+      yield* TestClock.setTime(Date.parse("2026-01-01T00:00:30.000Z"));
+      yield* engine.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("cmd-snooze-duplicate"),
+        threadId,
+        snoozedUntil: firstWake,
+      });
+      yield* assertPlacement(firstWake, firstCommandId);
+
+      const { sequence: lastSnoozeSequence } = yield* engine.dispatch({
+        type: "thread.snooze",
+        commandId: laterCommandId,
+        threadId,
+        snoozedUntil: laterWake,
+      });
+      yield* assertPlacement(laterWake, laterCommandId);
+
+      yield* TestClock.setTime(Date.parse(laterWake));
+      yield* assertPlacement(laterWake, laterCommandId);
+      assert.strictEqual(yield* engine.latestSequence, lastSnoozeSequence);
+
+      yield* engine.dispatch({
+        type: "thread.unsnooze",
+        commandId: CommandId.make("cmd-snooze-clear"),
+        threadId,
+        reason: "user",
+      });
+      yield* assertPlacement(null, null);
+    }),
+  );
+});
+
+const engineLayer = it.layer(engineTestLayer);
 
 engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
   it.effect("projects dispatched engine events immediately", () =>

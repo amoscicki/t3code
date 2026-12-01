@@ -347,6 +347,7 @@ export function projectEvent(
             activeOrderKey: null,
             snoozedUntil: null,
             snoozedAt: null,
+            snoozeCommandId: null,
             deletedAt: null,
             messages: [],
             activities: [],
@@ -437,14 +438,20 @@ export function projectEvent(
 
     case "thread.snoozed":
       return decodeForEvent(ThreadSnoozedPayload, event.payload, event.type, "payload").pipe(
-        Effect.map((payload) => ({
-          ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
-            snoozedUntil: payload.snoozedUntil,
-            snoozedAt: payload.snoozedAt,
-            updatedAt: payload.updatedAt,
-          }),
-        })),
+        Effect.map((payload) => {
+          const existing = nextBase.threads.find((thread) => thread.id === payload.threadId);
+          const samePlacement =
+            existing?.snoozedUntil === payload.snoozedUntil && existing.snoozedAt != null;
+          return {
+            ...nextBase,
+            threads: updateThread(nextBase.threads, payload.threadId, {
+              snoozedUntil: payload.snoozedUntil,
+              snoozedAt: payload.snoozedAt,
+              ...(samePlacement ? {} : { snoozeCommandId: event.commandId }),
+              updatedAt: payload.updatedAt,
+            }),
+          };
+        }),
       );
 
     case "thread.unsnoozed":
@@ -454,6 +461,7 @@ export function projectEvent(
           threads: updateThread(nextBase.threads, payload.threadId, {
             snoozedUntil: null,
             snoozedAt: null,
+            snoozeCommandId: null,
             updatedAt: payload.updatedAt,
           }),
         })),
